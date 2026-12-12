@@ -334,6 +334,8 @@ catch (RabbitMqUnavailableException)
 
 ## OpenTelemetry
 
+Since 0.1.3 the attribute names are those of semantic conventions 1.45.0: `messaging.system.name` was `messaging.system`, `rabbitmq.destination.routing_key` was `messaging.rabbitmq.destination.routing_key`, and `rabbitmq.message.delivery_tag` was `messaging.rabbitmq.message.delivery_tag`. A dashboard, an alert or a query keyed on an old name needs the new one.
+
 ### Tracing
 
 The library creates spans for publish, request, and receive operations using the activity source name exposed by `RabbitMqTelemetry.ActivitySourceName`.
@@ -345,7 +347,7 @@ builder.Services.AddOpenTelemetry()
         .AddOtlpExporter());
 ```
 
-Spans follow [OpenTelemetry messaging semantic conventions](https://opentelemetry.io/docs/specs/semconv/messaging/):
+Spans follow the [OpenTelemetry messaging semantic conventions](https://opentelemetry.io/docs/specs/semconv/messaging/) of version 1.45.0, which the activity source and the meter declare as their schema URL:
 
 | Operation | Span name | Kind | `messaging.operation.type` |
 |---|---|---|---|
@@ -354,7 +356,7 @@ Spans follow [OpenTelemetry messaging semantic conventions](https://opentelemetr
 | `ConsumeAsync` | `process {queue}` | Consumer | `process` |
 | `ConsumeRpcAsync` | `process {queue}` | Consumer | `process` |
 
-Each span carries the messaging attributes (`messaging.system`, `messaging.destination.name`, `messaging.operation.name`, `messaging.operation.type`, `messaging.rabbitmq.destination.routing_key`, `server.address`, `server.port`, `messaging.message.body.size`) plus `messaging.rabbitmq.message.delivery_tag`, `messaging.message.id`, and `messaging.message.conversation_id` on the consumer side when available. All sampling-relevant attributes are set at activity creation time. On failure, the span sets `error.type`, records the exception via `Activity.AddException`, and sets the status to `Error`.
+Each span carries the messaging attributes (`messaging.system.name`, `messaging.destination.name`, `messaging.operation.name`, `messaging.operation.type`, `rabbitmq.destination.routing_key`, `server.address`, `server.port`, `messaging.message.body.size`) plus `rabbitmq.message.delivery_tag`, `messaging.message.id`, and `messaging.message.conversation_id` on the consumer side when available. All sampling-relevant attributes are set at activity creation time. On failure, the span sets `error.type`, records the exception via `Activity.AddException`, and sets the status to `Error`.
 
 ### Metrics
 
@@ -375,7 +377,7 @@ builder.Services.AddOpenTelemetry()
 | `messaging.process.duration` | Histogram | `s` | Per invocation of `ProcessMessageAsync` |
 | `sanyappc.rabbitmq.connection.recovery.duration` | Histogram | `s` | Once per recovered connection, from the loss until the connection, its channels and their consumers are back |
 
-Every messaging instrument includes `messaging.system`, `messaging.destination.name`, `messaging.operation.name`, `messaging.operation.type`, `messaging.rabbitmq.destination.routing_key`, `server.address`, and `server.port`. Failed operations additionally set `error.type` to one of `timeout`, `request_rejected`, `broker_unavailable`, or the fully qualified exception type for unexpected errors. The recovery histogram carries only `messaging.system`, `server.address`, and `server.port`, since one connection serves every queue.
+Every messaging instrument includes `messaging.system.name`, `messaging.destination.name`, `messaging.operation.name`, `messaging.operation.type`, `rabbitmq.destination.routing_key`, `server.address`, and `server.port`. Failed operations additionally set `error.type` to one of `timeout`, `request_rejected`, `broker_unavailable`, or the fully qualified exception type for unexpected errors. The recovery histogram carries only `messaging.system.name`, `server.address`, and `server.port`, since one connection serves every queue.
 
 ### Log events
 
@@ -410,4 +412,4 @@ Each consumed message is processed inside a logger scope, so every line logged m
 |---|---|
 | `messaging.destination.name` | Queue name |
 | `messaging.message.id` | AMQP message ID (null if not set by publisher) |
-| `messaging.rabbitmq.message.delivery_tag` | Per-channel delivery sequence number |
+| `rabbitmq.message.delivery_tag` | Per-channel delivery sequence number |

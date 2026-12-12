@@ -24,7 +24,7 @@ public sealed class MessageLogScopeTests
 
         Assert.Equal(consumer.Queue, attributes["messaging.destination.name"]);
         Assert.Contains("messaging.message.id", attributes.Keys);
-        Assert.Equal(1UL, attributes["messaging.rabbitmq.message.delivery_tag"]);
+        Assert.Equal(1UL, attributes["rabbitmq.message.delivery_tag"]);
         Assert.DoesNotContain("TraceId", attributes.Keys);
         Assert.Equal($"queue {consumer.Queue}, message {attributes["messaging.message.id"] ?? "-"}, delivery tag 1", scope.ToString());
     }

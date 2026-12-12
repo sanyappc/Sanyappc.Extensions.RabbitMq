@@ -20,17 +20,19 @@ public static class RabbitMqTelemetry
         HistogramBucketBoundaries = [1, 2.5, 5, 7.5, 10, 15, 30, 60, 120, 300]
     };
 
+    internal const string SchemaUrl = "https://opentelemetry.io/schemas/1.45.0";
+
     internal const string SystemValue = "rabbitmq";
 
-    internal const string SystemTag = "messaging.system";
+    internal const string SystemNameTag = "messaging.system.name";
     internal const string DestinationNameTag = "messaging.destination.name";
     internal const string OperationNameTag = "messaging.operation.name";
     internal const string OperationTypeTag = "messaging.operation.type";
     internal const string MessageIdTag = "messaging.message.id";
     internal const string ConversationIdTag = "messaging.message.conversation_id";
     internal const string MessageBodySizeTag = "messaging.message.body.size";
-    internal const string RoutingKeyTag = "messaging.rabbitmq.destination.routing_key";
-    internal const string DeliveryTagTag = "messaging.rabbitmq.message.delivery_tag";
+    internal const string RoutingKeyTag = "rabbitmq.destination.routing_key";
+    internal const string DeliveryTagTag = "rabbitmq.message.delivery_tag";
     internal const string ServerAddressTag = "server.address";
     internal const string ServerPortTag = "server.port";
     internal const string ErrorTypeTag = "error.type";
@@ -43,8 +45,17 @@ public static class RabbitMqTelemetry
     internal const string RequestRejectedError = "request_rejected";
     internal const string BrokerUnavailableError = "broker_unavailable";
 
-    internal static readonly ActivitySource ActivitySource = new(ActivitySourceName, version);
-    internal static readonly Meter Meter = new(MeterName, version);
+    internal static readonly ActivitySource ActivitySource = new(new ActivitySourceOptions(ActivitySourceName)
+    {
+        Version = version,
+        TelemetrySchemaUrl = SchemaUrl
+    });
+
+    internal static readonly Meter Meter = new(new MeterOptions(MeterName)
+    {
+        Version = version,
+        TelemetrySchemaUrl = SchemaUrl
+    });
 
     internal static readonly Counter<long> SentMessages =
         Meter.CreateCounter<long>("messaging.client.sent.messages", "{message}", "Number of messages producer attempted to send to the broker.");
@@ -68,7 +79,7 @@ public static class RabbitMqTelemetry
     {
         TagList tags = new()
         {
-            { SystemTag, SystemValue },
+            { SystemNameTag, SystemValue },
             { DestinationNameTag, queue },
             { OperationNameTag, operation },
             { OperationTypeTag, operation },
@@ -111,7 +122,7 @@ public static class RabbitMqTelemetry
     {
         TagList tags = new()
         {
-            { SystemTag, SystemValue },
+            { SystemNameTag, SystemValue },
             { ServerAddressTag, serverAddress },
             { ServerPortTag, serverPort }
         };

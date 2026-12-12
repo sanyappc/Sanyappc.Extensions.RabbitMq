@@ -42,7 +42,7 @@ internal sealed class Measurements : IDisposable
         if (!Equals(copied.GetValueOrDefault(tagKey), tagValue))
             return;
 
-        measured.Writer.TryWrite(new Measurement(value, copied));
+        measured.Writer.TryWrite(new Measurement(value, copied, instrument.Meter.TelemetrySchemaUrl));
     }
 
     public Task<Measurement> NextAsync(TimeSpan patience, CancellationToken cancellationToken) =>
