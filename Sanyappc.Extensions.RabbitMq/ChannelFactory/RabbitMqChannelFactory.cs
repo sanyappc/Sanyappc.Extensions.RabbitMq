@@ -19,13 +19,16 @@ internal partial class RabbitMqChannelFactory(ILogger<RabbitMqChannelFactory> lo
         UserName = options.Username,
         Password = options.Password,
         AutomaticRecoveryEnabled = true,
-        TopologyRecoveryEnabled = true,
+        // The client redeclares queues and consumers one at a time, a few round trips each: whoever takes a channel declares what it needs itself.
+        TopologyRecoveryEnabled = false,
         NetworkRecoveryInterval = options.RecoveryInterval
     };
 
     private readonly SemaphoreSlim semaphoreSlim = new(1, 1);
+    private readonly Lock recoveryLock = new();
     private IConnection? connection;
     private long connectionLostAt;
+    private TaskCompletionSource? recovery;
 
     public string ServerAddress => connectionFactory.HostName;
 
@@ -94,7 +97,12 @@ internal partial class RabbitMqChannelFactory(ILogger<RabbitMqChannelFactory> lo
         if (args.Initiator == ShutdownInitiator.Application)
             return Task.CompletedTask;
 
-        Interlocked.CompareExchange(ref connectionLostAt, Stopwatch.GetTimestamp(), 0);
+        lock (recoveryLock)
+        {
+            if (connectionLostAt == 0)
+                connectionLostAt = Stopwatch.GetTimestamp();
+        }
+
         LogConnectionLost(logger, ServerAddress, ServerPort, args.ReplyText, connectionFactory.NetworkRecoveryInterval);
 
         return Task.CompletedTask;
@@ -109,13 +117,25 @@ internal partial class RabbitMqChannelFactory(ILogger<RabbitMqChannelFactory> lo
 
     private Task OnRecoverySucceededAsync(object? sender, AsyncEventArgs args)
     {
-        long lostAt = Interlocked.Exchange(ref connectionLostAt, 0);
-        if (lostAt == 0)
-            return Task.CompletedTask;
+        long lostAt;
+        TaskCompletionSource? recovered;
 
-        TimeSpan outage = Stopwatch.GetElapsedTime(lostAt);
-        LogConnectionRecovered(logger, ServerAddress, ServerPort, outage);
-        RabbitMqTelemetry.RecordConnectionRecovery(ServerAddress, ServerPort, outage);
+        lock (recoveryLock)
+        {
+            lostAt = connectionLostAt;
+            connectionLostAt = 0;
+            recovered = recovery;
+            recovery = null;
+        }
+
+        if (lostAt != 0)
+        {
+            TimeSpan outage = Stopwatch.GetElapsedTime(lostAt);
+            LogConnectionRecovered(logger, ServerAddress, ServerPort, outage);
+            RabbitMqTelemetry.RecordConnectionRecovery(ServerAddress, ServerPort, outage);
+        }
+
+        recovered?.TrySetResult();
 
         return Task.CompletedTask;
     }
@@ -137,10 +157,41 @@ internal partial class RabbitMqChannelFactory(ILogger<RabbitMqChannelFactory> lo
         IChannel channel = await connection.CreateChannelAsync(cancellationToken: cancellationToken)
             .ConfigureAwait(false);
 
-        await channel.BasicQosAsync(0, 1, false, cancellationToken)
-           .ConfigureAwait(false);
+        try
+        {
+            await channel.BasicQosAsync(0, 1, false, cancellationToken)
+               .ConfigureAwait(false);
+        }
+        catch
+        {
+            await channel.DisposeAsync()
+                .ConfigureAwait(false);
+
+            throw;
+        }
 
         return channel;
+    }
+
+    public async Task WaitForConnectionAsync(CancellationToken cancellationToken = default)
+    {
+        IConnection connection = await GetOrCreateConnectionAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        Task recovered;
+
+        lock (recoveryLock)
+        {
+            // A channel hears of a loss before the connection's own handler does, and the client reopens the connection before it has reopened its channels.
+            if (connectionLostAt == 0 && connection.IsOpen)
+                return;
+
+            recovery ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            recovered = recovery.Task;
+        }
+
+        await recovered.WaitAsync(cancellationToken)
+            .ConfigureAwait(false);
     }
 
     public async ValueTask DisposeAsync()

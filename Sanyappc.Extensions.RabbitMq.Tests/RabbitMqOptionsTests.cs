@@ -77,12 +77,11 @@ public sealed class RabbitMqOptionsTests
         Assert.Contains(nameof(RabbitMqOptions.ReplyTimeout), failure.Message);
     }
 
-    // 30 days: past the semaphore's bound but inside a timer's, so one shared bound would have let it through.
     [Fact]
-    public void ARecoveryTimeoutLongerThanTheWaitCanTakeIsRejected()
+    public void ARecoveryTimeoutLongerThanATimerCanWaitIsRejected()
     {
         OptionsValidationException failure = Assert.Throws<OptionsValidationException>(
-            () => ResolveWith(options => options.RecoveryTimeout = TimeSpan.FromDays(30)));
+            () => ResolveWith(options => options.RecoveryTimeout = TimeSpan.FromDays(60)));
 
         Assert.Contains(nameof(RabbitMqOptions.RecoveryTimeout), failure.Message);
     }

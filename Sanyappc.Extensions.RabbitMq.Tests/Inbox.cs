@@ -18,4 +18,14 @@ internal sealed class Inbox
         {
         }
     }
+
+    public async Task WaitForAllAsync(IEnumerable<string> texts, TimeSpan patience, CancellationToken cancellationToken)
+    {
+        using CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(patience);
+
+        HashSet<string> awaited = [.. texts];
+        while (awaited.Count > 0)
+            awaited.Remove(await received.Reader.ReadAsync(deadline.Token));
+    }
 }

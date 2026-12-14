@@ -34,7 +34,7 @@ The library binds options from the `RabbitMq` configuration section.
 > Durations are `TimeSpan` values, written `hh:mm:ss` in configuration.
 > `ReplyTimeout` is how long `RequestAsync` waits for a reply. Default is `00:00:05`; `Timeout.InfiniteTimeSpan` (`-00:00:00.001` in configuration) waits indefinitely.
 > `RecoveryInterval` is the wait between reconnect attempts after a lost connection. Default is `00:00:05`.
-> `RecoveryTimeout` is how long a consumer waits for its connection to come back before it gives up. Default is `00:01:00`; it must be greater than `RecoveryInterval`. See [Connection recovery](#connection-recovery).
+> `RecoveryTimeout` is how long a consumer waits to be consuming again after a lost connection before it gives up. Default is `00:01:00`; it must be greater than `RecoveryInterval`. See [Connection recovery](#connection-recovery).
 
 ### Environment variables
 
@@ -280,16 +280,20 @@ builder.Services.AddHealthChecks()
 
 ## Connection recovery
 
-A lost broker connection does not stop a consumer. The client reconnects every `RecoveryInterval`, redeclares the queues, restores the channels and their consumers, and `ConsumeAsync` / `ConsumeRpcAsync` carry on in the same process. A message that was delivered but not yet acknowledged when the connection dropped is redelivered, so processing must tolerate a repeat. Publishing during the outage throws `RabbitMqUnavailableException`; once the connection is back, the next publish uses it.
+A lost broker connection does not stop a consumer. The client reconnects every `RecoveryInterval`, and once the connection is back every consumer opens a channel, declares its queue and consumes again. The consumers of a connection do this at the same time, so all of them are back four round trips to the broker after the connection, however many they are, and `ConsumeAsync` / `ConsumeRpcAsync` carry on in the same process. Publishing during the outage throws `RabbitMqUnavailableException`; once the connection is back, the next publish uses it.
+
+A message that was delivered but not yet acknowledged when the connection dropped is redelivered, so processing must tolerate a repeat. A handler still running at that moment is not interrupted: the client waits for it before it starts to reconnect, and its acknowledgement or reply then fails, the channel being gone. `RecoveryTimeout` therefore has to cover the longest handler as well.
 
 A consumer gives up and throws `RabbitMqUnavailableException` when:
 
-- its connection is not back within `RecoveryTimeout`. The hosted consumers registered by `AddRabbitMqConsumer` / `AddRabbitMqRpcConsumer` then stop the host with exit code `1`, so an orchestrator restarts the process;
-- the broker closes its channel while the connection stays open, for example after an acknowledgement with an unknown delivery tag. The client never reopens such a channel, so the consumer fails at once instead of waiting.
+- it is not consuming again within `RecoveryTimeout` of the loss. The hosted consumers registered by `AddRabbitMqConsumer` / `AddRabbitMqRpcConsumer` then stop the host with exit code `1`, so an orchestrator restarts the process;
+- the broker closes its channel while the connection stays open, for example after an acknowledgement with an unknown delivery tag. Such a close answers something the consumer did, which a new channel would only repeat, so the consumer fails at once instead of waiting.
 
-The channel factory logs every loss and recovery: the loss is a warning (event `3`), each failed attempt and the recovery are information (events `4` and `5`), and every consumer notes its channel going down and coming back (events `42` and `47`). See [Log events](#log-events).
+The channel factory logs every loss and recovery: the loss is a warning (event `3`), each failed attempt and the recovery are information (events `4` and `5`), and every consumer notes the loss of its channel and the moment it consumes again (events `42` and `47`). See [Log events](#log-events).
 
 Each recovery is also measured by `sanyappc.rabbitmq.connection.recovery.duration` (see [Metrics](#metrics)), so recoveries stay visible on a dashboard although nothing restarts.
+
+Since 0.1.5 the consumers restore themselves and the client's topology recovery is off: the client redeclared the queues and reopened the channels with their consumers one at a time, six round trips a consumer, so a host with dozens of consumers and a distant broker could take longer than `RecoveryTimeout` and stop. The recovery histogram and event `5` now end when the connection is open again, and event `47` is information where it was debug. A channel taken from `IRabbitMqChannelFactory.CreateChannelAsync` is still reopened with its connection, but nothing declared or consumed on it is restored: await `WaitForConnectionAsync`, which completes once the connection and the channels held on it are open again, and declare it anew. A type that implements `IRabbitMqChannelFactory` has that member to add.
 
 ## Error handling
 
@@ -375,7 +379,7 @@ builder.Services.AddOpenTelemetry()
 | `messaging.client.consumed.messages` | Counter | `{message}` | On each delivered message |
 | `messaging.client.operation.duration` | Histogram | `s` | Per `PublishAsync` / `RequestAsync` call (success or failure) |
 | `messaging.process.duration` | Histogram | `s` | Per invocation of `ProcessMessageAsync` |
-| `sanyappc.rabbitmq.connection.recovery.duration` | Histogram | `s` | Once per recovered connection, from the loss until the connection, its channels and their consumers are back |
+| `sanyappc.rabbitmq.connection.recovery.duration` | Histogram | `s` | Once per recovered connection, from the loss until the connection is open again; its consumers are back four round trips later |
 
 Every messaging instrument includes `messaging.system.name`, `messaging.destination.name`, `messaging.operation.name`, `messaging.operation.type`, `rabbitmq.destination.routing_key`, `server.address`, and `server.port`. Failed operations additionally set `error.type` to one of `timeout`, `request_rejected`, `broker_unavailable`, or the fully qualified exception type for unexpected errors. The recovery histogram carries only `messaging.system.name`, `server.address`, and `server.port`, since one connection serves every queue.
 
@@ -402,7 +406,7 @@ Every message the library logs carries a stable event id, so a sink can filter o
 | 44 | Debug | `Received RPC message from queue {messaging.destination.name}` |
 | 45 | Error | `Error processing RPC message from queue {messaging.destination.name}`, with the exception |
 | 46 | Error | `RabbitMQ broker unavailable while consuming RPC from queue {messaging.destination.name}`, with the exception |
-| 47 | Debug | `Resumed consuming from queue {messaging.destination.name} after the connection recovered` |
+| 47 | Information | `Resumed consuming from queue {messaging.destination.name} after the connection recovered` |
 
 ### Log correlation
 

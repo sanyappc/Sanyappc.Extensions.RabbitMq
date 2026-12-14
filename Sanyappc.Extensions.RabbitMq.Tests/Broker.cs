@@ -81,6 +81,14 @@ internal static class Broker
         await channel.BasicPublishAsync(string.Empty, queue, JsonSerializer.SerializeToUtf8Bytes(text), cancellationToken);
     }
 
+    public static async Task<uint> CountConsumersAsync(string queue, CancellationToken cancellationToken)
+    {
+        await using IConnection connection = await ConnectAsync(cancellationToken);
+        await using IChannel channel = await connection.CreateChannelAsync(cancellationToken: cancellationToken);
+
+        return await channel.ConsumerCountAsync(queue, cancellationToken);
+    }
+
     public static async Task DeleteQueueAsync(string queue)
     {
         await using IConnection connection = await ConnectAsync(CancellationToken.None);

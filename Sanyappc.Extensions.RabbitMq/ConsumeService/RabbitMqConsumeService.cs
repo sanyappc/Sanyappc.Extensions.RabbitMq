@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Threading.Channels;
 
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -41,42 +40,103 @@ internal partial class RabbitMqConsumeService(ILogger<RabbitMqConsumeService> lo
     [LoggerMessage(EventId = 46, Level = LogLevel.Error, Message = "RabbitMQ broker unavailable while consuming RPC from queue {messaging.destination.name}")]
     private static partial void LogRpcConsumeFailed(ILogger logger, [TagName("messaging.destination.name")] string queue, Exception exception);
 
-    [LoggerMessage(EventId = 47, Level = LogLevel.Debug, Message = "Resumed consuming from queue {messaging.destination.name} after the connection recovered")]
+    // Information: the connection's own recovery line comes before the consumers are back, so this is the one that says a queue is consumed again.
+    [LoggerMessage(EventId = 47, Level = LogLevel.Information, Message = "Resumed consuming from queue {messaging.destination.name} after the connection recovered")]
     private static partial void LogConsumeResumed(ILogger logger, [TagName("messaging.destination.name")] string queue);
 
     private static RabbitMqUnavailableException ChannelShutDownUnexpectedly(string consuming, string queue, ShutdownEventArgs reason) =>
         new($"RabbitMQ channel shut down unexpectedly while {consuming} from queue '{queue}': {reason.ReplyText}");
 
-    private async Task ConsumeUntilClosedAsync(IChannel channel, string queue, string consuming, CancellationToken cancellationToken)
+    private async Task<IChannel> AttachAsync(string queue, Func<IChannel, IAsyncBasicConsumer> createConsumer, CancellationToken cancellationToken)
     {
-        Channel<ChannelShutdown> shutdowns = Channel.CreateUnbounded<ChannelShutdown>();
-        // Never disposed: the client snapshots its handlers before invoking them, so a recovery can still release this after the unsubscribe below.
-        SemaphoreSlim recoveries = new(0);
-        IRecoverable? recoverable = channel as IRecoverable;
+        IChannel channel = await rabbitMqChannelFactory.CreateChannelAsync(cancellationToken)
+            .ConfigureAwait(false);
 
-        Task OnShutdownAsync(object? sender, ShutdownEventArgs reason)
+        try
         {
-            // Read now: by the time the loop sees this shutdown, the recovery may already have reopened the connection.
-            shutdowns.Writer.TryWrite(new ChannelShutdown(reason, rabbitMqChannelFactory.IsConnectionOpen));
-            return Task.CompletedTask;
-        }
+            await channel.QueueDeclareAsync(queue, true, false, false, cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
 
-        Task OnRecoveryAsync(object? sender, AsyncEventArgs args)
+            await channel.BasicConsumeAsync(queue, false, createConsumer(channel), cancellationToken)
+               .ConfigureAwait(false);
+
+            return channel;
+        }
+        catch
         {
-            recoveries.Release();
-            return Task.CompletedTask;
+            await channel.DisposeAsync()
+                .ConfigureAwait(false);
+
+            throw;
         }
+    }
 
-        if (recoverable is not null)
-            recoverable.RecoveryAsync += OnRecoveryAsync;
+    private async Task<IChannel> ReattachAsync(string queue, string consuming, Func<IChannel, IAsyncBasicConsumer> createConsumer, ShutdownEventArgs connectionLoss, CancellationToken cancellationToken)
+    {
+        TimeSpan recoveryTimeout = rabbitMqOptions.Value.RecoveryTimeout;
 
-        channel.ChannelShutdownAsync += OnShutdownAsync;
+        using CancellationTokenSource recoveryDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        recoveryDeadline.CancelAfter(recoveryTimeout);
 
         try
         {
             while (true)
             {
-                ChannelShutdown shutdown = await shutdowns.Reader.ReadAsync(cancellationToken)
+                await rabbitMqChannelFactory.WaitForConnectionAsync(recoveryDeadline.Token)
+                    .ConfigureAwait(false);
+
+                try
+                {
+                    return await AttachAsync(queue, createConsumer, recoveryDeadline.Token)
+                        .ConfigureAwait(false);
+                }
+                // Lost again before this consumer was back: the next recovery falls under the same deadline.
+                catch (Exception) when (!recoveryDeadline.IsCancellationRequested && !rabbitMqChannelFactory.IsConnectionOpen)
+                {
+                }
+            }
+        }
+        catch (OperationCanceledException) when (recoveryDeadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            throw new RabbitMqUnavailableException(
+                $"RabbitMQ connection was not recovered within {recoveryTimeout} after the channel shut down while {consuming} from queue '{queue}': {connectionLoss.ReplyText}");
+        }
+    }
+
+    private async Task ConsumeUntilClosedAsync(string queue, string consuming, Func<IChannel, IAsyncBasicConsumer> createConsumer, CancellationToken cancellationToken)
+    {
+        async Task<ChannelShutdown> WaitForShutdownAsync(IChannel attached)
+        {
+            TaskCompletionSource<ChannelShutdown> shutdown = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            Task OnShutdownAsync(object? sender, ShutdownEventArgs reason)
+            {
+                // Read now: by the time the loop sees this shutdown, the recovery may already have reopened the connection.
+                shutdown.TrySetResult(new ChannelShutdown(reason, rabbitMqChannelFactory.IsConnectionOpen));
+                return Task.CompletedTask;
+            }
+
+            attached.ChannelShutdownAsync += OnShutdownAsync;
+
+            try
+            {
+                return await shutdown.Task.WaitAsync(cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            finally
+            {
+                attached.ChannelShutdownAsync -= OnShutdownAsync;
+            }
+        }
+
+        IChannel channel = await AttachAsync(queue, createConsumer, cancellationToken)
+            .ConfigureAwait(false);
+
+        try
+        {
+            while (true)
+            {
+                ChannelShutdown shutdown = await WaitForShutdownAsync(channel)
                     .ConfigureAwait(false);
 
                 if (shutdown.Reason.Initiator == ShutdownInitiator.Application)
@@ -84,30 +144,24 @@ internal partial class RabbitMqConsumeService(ILogger<RabbitMqConsumeService> lo
 
                 LogChannelShutdown(logger, shutdown.Reason.ReplyText);
 
-                // The client recovers a channel only together with its connection: one the broker closed on its own stays closed.
+                // A channel the broker closed on its own answers something this consumer did, which a new channel would only repeat.
                 if (shutdown.ConnectionOpen)
                     throw ChannelShutDownUnexpectedly(consuming, queue, shutdown.Reason);
 
-                if (recoverable is null)
-                    throw ChannelShutDownUnexpectedly(consuming, queue, shutdown.Reason);
-
-                TimeSpan recoveryTimeout = rabbitMqOptions.Value.RecoveryTimeout;
-                bool recovered = await recoveries.WaitAsync(recoveryTimeout, cancellationToken)
+                // Before the client reconnects: it reopens every channel it still holds, one at a time.
+                await channel.DisposeAsync()
                     .ConfigureAwait(false);
 
-                if (!recovered)
-                    throw new RabbitMqUnavailableException(
-                        $"RabbitMQ connection was not recovered within {recoveryTimeout} after the channel shut down while {consuming} from queue '{queue}': {shutdown.Reason.ReplyText}");
+                channel = await ReattachAsync(queue, consuming, createConsumer, shutdown.Reason, cancellationToken)
+                    .ConfigureAwait(false);
 
                 LogConsumeResumed(logger, queue);
             }
         }
         finally
         {
-            channel.ChannelShutdownAsync -= OnShutdownAsync;
-
-            if (recoverable is not null)
-                recoverable.RecoveryAsync -= OnRecoveryAsync;
+            await channel.DisposeAsync()
+                .ConfigureAwait(false);
         }
     }
 
@@ -117,14 +171,8 @@ internal partial class RabbitMqConsumeService(ILogger<RabbitMqConsumeService> lo
         string serverAddress = rabbitMqChannelFactory.ServerAddress;
         int serverPort = rabbitMqChannelFactory.ServerPort;
 
-        try
+        AsyncEventingBasicConsumer CreateConsumer(IChannel channel)
         {
-            using IChannel channel = await rabbitMqChannelFactory.CreateChannelAsync(cancellationToken)
-                .ConfigureAwait(false);
-
-            await channel.QueueDeclareAsync(queue, true, false, false, cancellationToken: cancellationToken)
-                .ConfigureAwait(false);
-
             AsyncEventingBasicConsumer consumer = new(channel);
             consumer.ReceivedAsync += async (_, @event) =>
             {
@@ -160,10 +208,12 @@ internal partial class RabbitMqConsumeService(ILogger<RabbitMqConsumeService> lo
                 }
             };
 
-            await channel.BasicConsumeAsync(queue, false, consumer, cancellationToken)
-               .ConfigureAwait(false);
+            return consumer;
+        }
 
-            await ConsumeUntilClosedAsync(channel, queue, "consuming", cancellationToken)
+        try
+        {
+            await ConsumeUntilClosedAsync(queue, "consuming", CreateConsumer, cancellationToken)
                 .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -188,14 +238,8 @@ internal partial class RabbitMqConsumeService(ILogger<RabbitMqConsumeService> lo
         string serverAddress = rabbitMqChannelFactory.ServerAddress;
         int serverPort = rabbitMqChannelFactory.ServerPort;
 
-        try
+        AsyncEventingBasicConsumer CreateConsumer(IChannel channel)
         {
-            using IChannel channel = await rabbitMqChannelFactory.CreateChannelAsync(cancellationToken)
-                .ConfigureAwait(false);
-
-            await channel.QueueDeclareAsync(queue, true, false, false, cancellationToken: cancellationToken)
-                .ConfigureAwait(false);
-
             AsyncEventingBasicConsumer consumer = new(channel);
             consumer.ReceivedAsync += async (_, @event) =>
             {
@@ -244,10 +288,12 @@ internal partial class RabbitMqConsumeService(ILogger<RabbitMqConsumeService> lo
                 }
             };
 
-            await channel.BasicConsumeAsync(queue, false, consumer, cancellationToken)
-               .ConfigureAwait(false);
+            return consumer;
+        }
 
-            await ConsumeUntilClosedAsync(channel, queue, "consuming RPC", cancellationToken)
+        try
+        {
+            await ConsumeUntilClosedAsync(queue, "consuming RPC", CreateConsumer, cancellationToken)
                 .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
